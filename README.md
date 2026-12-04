@@ -26,7 +26,7 @@ The system aims to analyse electroluminescence (EL) images, identify potential d
 ## Technology Stack
 - Frontend: React.js
 - Backend: Python, FastAPI
-- AI: Pretrained deep learning model (under evaluation)
+- AI: Pretrained deep learning model
 - Image Processing: OpenCV
 - Database: MySQL
 - Data Visualisation: Recharts
@@ -34,17 +34,9 @@ The system aims to analyse electroluminescence (EL) images, identify potential d
 ## Proposed Implementation
 The application will accept EL images of solar cells, process them and analyse them using an existing pretrained deep learning model. The results will be presented through a web dashboard, with additional functionality for inspection history, comparison and reporting.
 
-## Project Status
-Currently in the research and development planning phase. Model selection, dataset verification and implementation are in progress.
-
 ## Future Scope
 - Advanced defect classification.
 - Improved quality assessment.
 - Long-term defect progression analysis.
 - Integration with industrial solar inspection workflows.
 
-## Author
-Individual Academic Mini Project
-
-## Disclaimer
-This project is intended for academic and research purposes. Inspection results require validation before use in industrial decision-making.
