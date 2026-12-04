@@ -1,5 +1,4 @@
 # SolarInspect
-# SolarInspect
 ### Intelligent Solar Cell Defect Detection and Quality Assessment System
 
 ## Overview
