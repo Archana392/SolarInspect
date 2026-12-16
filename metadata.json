@@ -1,0 +1,6 @@
+{
+  "name": "SolarInspect",
+  "description": "Intelligent Solar Cell Defect Detection and Quality Assessment System using Electroluminescence (EL) imaging.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
