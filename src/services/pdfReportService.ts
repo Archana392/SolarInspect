@@ -8,59 +8,85 @@ const DEFECT_COLORS: Record<string, string> = {
   'Finger Interruption': '#2563EB',
 };
 
-async function renderAnnotatedElImageDataUrl(
-  record: InspectionRecord
-): Promise<{ dataUrl: string; width: number; height: number } | null> {
+async function loadImageForCanvas(imageUrl: string): Promise<HTMLImageElement | null> {
+  // Fetch remote HTTPS images (e.g. Vercel Blob) in CORS mode to avoid non-CORS <img> cache tainting
+  let resolvedUrl = imageUrl;
+  let objectUrl: string | null = null;
+  if (/^https?:\/\//i.test(imageUrl)) {
+    try {
+      const resp = await fetch(imageUrl, { mode: 'cors' });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        objectUrl = URL.createObjectURL(blob);
+        resolvedUrl = objectUrl;
+      }
+    } catch {
+      // Fall back to direct Image load with crossOrigin='anonymous'
+    }
+  }
+
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      try {
-        const maxDim = 560;
-        const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
-        const width = Math.max(1, Math.round(img.naturalWidth * scale));
-        const height = Math.max(1, Math.round(img.naturalHeight * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(null);
-          return;
-        }
-
-        ctx.drawImage(img, 0, 0, width, height);
-
-        // Draw defect bounding overlays
-        record.defects.forEach((defect, idx) => {
-          const x = (defect.bbox.x / 100) * width;
-          const y = (defect.bbox.y / 100) * height;
-          const w = (defect.bbox.width / 100) * width;
-          const h = (defect.bbox.height / 100) * height;
-          const stroke = DEFECT_COLORS[defect.category] || '#DC2626';
-
-          ctx.strokeStyle = stroke;
-          ctx.lineWidth = 3;
-          ctx.strokeRect(x, y, w, h);
-
-          ctx.fillStyle = stroke;
-          const label = `#${idx + 1} ${defect.category} (${Math.round(defect.confidence * 100)}%)`;
-          ctx.font = 'bold 13px sans-serif';
-          const textWidth = ctx.measureText(label).width;
-          const labelY = y > 22 ? y - 20 : y + 4;
-          ctx.fillRect(x, labelY, textWidth + 10, 18);
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillText(label, x + 5, labelY + 13);
-        });
-
-        resolve({ dataUrl: canvas.toDataURL('image/jpeg', 0.92), width, height });
-      } catch {
-        resolve(null);
-      }
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve(img);
     };
-    img.onerror = () => resolve(null);
-    img.src = record.imageUrl;
+    img.onerror = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve(null);
+    };
+    img.src = resolvedUrl;
   });
+}
+
+async function renderAnnotatedElImageDataUrl(
+  record: InspectionRecord
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  const img = await loadImageForCanvas(record.imageUrl);
+  if (!img) return null;
+
+  try {
+    const maxDim = 560;
+    const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return null;
+    }
+
+    ctx.drawImage(img, 0, 0, width, height);
+
+    // Draw defect bounding overlays
+    record.defects.forEach((defect, idx) => {
+      const x = (defect.bbox.x / 100) * width;
+      const y = (defect.bbox.y / 100) * height;
+      const w = (defect.bbox.width / 100) * width;
+      const h = (defect.bbox.height / 100) * height;
+      const stroke = DEFECT_COLORS[defect.category] || '#DC2626';
+
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x, y, w, h);
+
+      ctx.fillStyle = stroke;
+      const label = `#${idx + 1} ${defect.category} (${Math.round(defect.confidence * 100)}%)`;
+      ctx.font = 'bold 13px sans-serif';
+      const textWidth = ctx.measureText(label).width;
+      const labelY = y > 22 ? y - 20 : y + 4;
+      ctx.fillRect(x, labelY, textWidth + 10, 18);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(label, x + 5, labelY + 13);
+    });
+
+    return { dataUrl: canvas.toDataURL('image/jpeg', 0.92), width, height };
+  } catch {
+    return null;
+  }
 }
 
 export async function generateInspectionPdfReport(

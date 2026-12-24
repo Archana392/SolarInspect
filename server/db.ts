@@ -19,6 +19,15 @@ interface MySqlConfig {
   user: string;
   password: string;
   database: string;
+  connectionLimit: number;
+  connectTimeout: number;
+  skipCreateDatabase: boolean;
+  isLocalLoopback: boolean;
+  ssl?: {
+    minVersion: 'TLSv1.2';
+    rejectUnauthorized: boolean;
+    ca?: string;
+  };
 }
 
 interface InspectionRow extends RowDataPacket {
@@ -106,8 +115,18 @@ export interface CellProgressionResponse {
   latestComparison: ProgressionComparison | null;
 }
 
-let pool: Pool | null = null;
-let lastDbError: string | null = null;
+const globalDbState = globalThis as typeof globalThis & {
+  __solarInspectPool?: Pool | null;
+  __solarInspectLastDbError?: string | null;
+  __solarInspectInitPromise?: Promise<boolean> | null;
+};
+
+let pool: Pool | null = globalDbState.__solarInspectPool ?? null;
+let lastDbError: string | null = globalDbState.__solarInspectLastDbError ?? null;
+
+function isLoopbackHost(host: string): boolean {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
 
 function getMySqlConfig(): MySqlConfig {
   const host = (process.env.MYSQL_HOST || '127.0.0.1').trim();
@@ -115,6 +134,7 @@ function getMySqlConfig(): MySqlConfig {
   const user = (process.env.MYSQL_USER || 'root').trim();
   const password = process.env.MYSQL_PASSWORD ?? '';
   const database = (process.env.MYSQL_DATABASE || 'solarinspect').trim();
+  const isLocalLoopback = isLoopbackHost(host);
 
   if (!/^[A-Za-z0-9_]+$/.test(database)) {
     throw new Error('MYSQL_DATABASE must contain only alphanumeric characters and underscores.');
@@ -123,7 +143,41 @@ function getMySqlConfig(): MySqlConfig {
     throw new Error('MYSQL_PORT must be a valid TCP port.');
   }
 
-  return { host, port, user, password, database };
+  const defaultLimit = process.env.VERCEL ? 3 : 5;
+  const rawLimit = Number(process.env.MYSQL_CONNECTION_LIMIT || defaultLimit);
+  const connectionLimit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(25, Math.round(rawLimit)))
+    : defaultLimit;
+
+  const rawTimeout = Number(process.env.MYSQL_CONNECT_TIMEOUT_MS || 10000);
+  const connectTimeout = Number.isFinite(rawTimeout)
+    ? Math.max(2000, Math.min(30000, Math.round(rawTimeout)))
+    : 10000;
+
+  const sslEnv = (process.env.MYSQL_SSL || '').trim().toLowerCase();
+  const useSsl = sslEnv === 'true' || (!isLocalLoopback && sslEnv !== 'false');
+  const sslCa = process.env.MYSQL_SSL_CA?.trim()
+    ? process.env.MYSQL_SSL_CA.replace(/\\n/g, '\n')
+    : undefined;
+
+  return {
+    host,
+    port,
+    user,
+    password,
+    database,
+    connectionLimit,
+    connectTimeout,
+    skipCreateDatabase: process.env.MYSQL_SKIP_CREATE_DB === 'true',
+    isLocalLoopback,
+    ssl: useSsl
+      ? {
+          minVersion: 'TLSv1.2',
+          rejectUnauthorized: process.env.MYSQL_SSL_REJECT_UNAUTHORIZED !== 'false',
+          ...(sslCa ? { ca: sslCa } : {}),
+        }
+      : undefined,
+  };
 }
 
 function sanitizeDbError(err: unknown): string {
@@ -136,113 +190,153 @@ function sanitizeDbError(err: unknown): string {
 }
 
 export async function initDatabase(): Promise<boolean> {
-  const cfg = getMySqlConfig();
+  if (pool) {
+    return true;
+  }
+  if (globalDbState.__solarInspectInitPromise) {
+    return globalDbState.__solarInspectInitPromise;
+  }
 
-  try {
-    const bootstrapConn = await mysql.createConnection({
-      host: cfg.host,
-      port: cfg.port,
-      user: cfg.user,
-      password: cfg.password,
-      connectTimeout: 5000,
-    });
+  const runInit = async (): Promise<boolean> => {
+    const cfg = getMySqlConfig();
+    const allowLocalKeyRetrieval =
+      process.env.NODE_ENV !== 'production' && cfg.isLocalLoopback && !cfg.ssl;
 
     try {
-      await bootstrapConn.query(
-        `CREATE DATABASE IF NOT EXISTS \`${cfg.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
-      );
+      if (!cfg.skipCreateDatabase) {
+        const bootstrapConn = await mysql.createConnection({
+          host: cfg.host,
+          port: cfg.port,
+          user: cfg.user,
+          password: cfg.password,
+          connectTimeout: cfg.connectTimeout,
+          ...(cfg.ssl ? { ssl: cfg.ssl } : {}),
+          ...(allowLocalKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
+        });
+
+        try {
+          await bootstrapConn.query(
+            `CREATE DATABASE IF NOT EXISTS \`${cfg.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
+          );
+        } catch (createErr) {
+          const dbErr = createErr as { code?: string };
+          // Least-privilege cloud DB accounts may lack CREATE DATABASE even when the schema exists
+          if (
+            dbErr?.code !== 'ER_DBACCESS_DENIED_ERROR' &&
+            dbErr?.code !== 'ER_ACCESS_DENIED_ERROR' &&
+            dbErr?.code !== 'ER_SPECIFIC_ACCESS_DENIED_ERROR'
+          ) {
+            throw createErr;
+          }
+        } finally {
+          await bootstrapConn.end();
+        }
+      }
+
+      const nextPool = mysql.createPool({
+        host: cfg.host,
+        port: cfg.port,
+        user: cfg.user,
+        password: cfg.password,
+        database: cfg.database,
+        waitForConnections: true,
+        connectionLimit: cfg.connectionLimit,
+        maxIdle: Math.min(cfg.connectionLimit, process.env.VERCEL ? 2 : 3),
+        idleTimeout: process.env.VERCEL ? 30000 : 60000,
+        queueLimit: 0,
+        connectTimeout: cfg.connectTimeout,
+        enableKeepAlive: true,
+        keepAliveInitialDelay: 10000,
+        timezone: 'Z',
+        ...(cfg.ssl ? { ssl: cfg.ssl } : {}),
+        ...(allowLocalKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
+      });
+
+      await nextPool.query(`
+        CREATE TABLE IF NOT EXISTS inspections (
+          id VARCHAR(64) PRIMARY KEY,
+          cell_id VARCHAR(64) NOT NULL,
+          module_ref VARCHAR(64) NOT NULL,
+          inspected_at DATETIME(3) NOT NULL,
+          date_label VARCHAR(32) NOT NULL,
+          image_url VARCHAR(512) NOT NULL,
+          original_camera_url VARCHAR(512) NULL,
+          image_name VARCHAR(255) NOT NULL,
+          analysis_source VARCHAR(100) NOT NULL,
+          is_sample_record BOOLEAN NOT NULL DEFAULT FALSE,
+          operator_note TEXT NOT NULL,
+          primary_category ENUM('Healthy', 'Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
+          microcracks_count INT NOT NULL DEFAULT 0,
+          inactive_regions_count INT NOT NULL DEFAULT 0,
+          broken_cells_count INT NOT NULL DEFAULT 0,
+          finger_interruptions_count INT NOT NULL DEFAULT 0,
+          total_defects_count INT NOT NULL DEFAULT 0,
+          grade ENUM('Grade A', 'Grade B', 'Grade C') NOT NULL,
+          status ENUM('Healthy', 'Minor Defect', 'Critical Defect') NOT NULL,
+          score INT NOT NULL,
+          estimated_power_loss_percent DECIMAL(5,1) NOT NULL,
+          assessment_summary TEXT NOT NULL,
+          assessment_recommendation TEXT NOT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_inspections_cell_time (cell_id, inspected_at),
+          INDEX idx_inspections_time (inspected_at DESC),
+          INDEX idx_inspections_grade (grade)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      await nextPool.query(`
+        CREATE TABLE IF NOT EXISTS inspection_defects (
+          id VARCHAR(64) PRIMARY KEY,
+          inspection_id VARCHAR(64) NOT NULL,
+          sort_order INT NOT NULL DEFAULT 0,
+          category ENUM('Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
+          confidence DECIMAL(4,2) NOT NULL,
+          severity ENUM('Low', 'Moderate', 'Critical') NOT NULL,
+          area_percent DECIMAL(5,1) NOT NULL,
+          bbox_x DECIMAL(5,1) NOT NULL,
+          bbox_y DECIMAL(5,1) NOT NULL,
+          bbox_width DECIMAL(5,1) NOT NULL,
+          bbox_height DECIMAL(5,1) NOT NULL,
+          description TEXT NOT NULL,
+          INDEX idx_defects_inspection (inspection_id),
+          CONSTRAINT fk_defects_inspection
+            FOREIGN KEY (inspection_id) REFERENCES inspections(id)
+            ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      await nextPool.query(`
+        CREATE TABLE IF NOT EXISTS inspection_rule_checks (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          inspection_id VARCHAR(64) NOT NULL,
+          rule_id VARCHAR(64) NOT NULL,
+          label VARCHAR(255) NOT NULL,
+          threshold VARCHAR(128) NOT NULL,
+          observed VARCHAR(128) NOT NULL,
+          passed BOOLEAN NOT NULL,
+          INDEX idx_rules_inspection (inspection_id),
+          CONSTRAINT fk_rules_inspection
+            FOREIGN KEY (inspection_id) REFERENCES inspections(id)
+            ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      pool = nextPool;
+      lastDbError = null;
+      globalDbState.__solarInspectPool = nextPool;
+      globalDbState.__solarInspectLastDbError = null;
+      return true;
+    } catch (err) {
+      lastDbError = sanitizeDbError(err);
+      globalDbState.__solarInspectLastDbError = lastDbError;
+      return false;
     } finally {
-      await bootstrapConn.end();
+      globalDbState.__solarInspectInitPromise = null;
     }
+  };
 
-    const nextPool = mysql.createPool({
-      host: cfg.host,
-      port: cfg.port,
-      user: cfg.user,
-      password: cfg.password,
-      database: cfg.database,
-      waitForConnections: true,
-      connectionLimit: 10,
-      queueLimit: 0,
-      timezone: 'Z',
-    });
-
-    await nextPool.query(`
-      CREATE TABLE IF NOT EXISTS inspections (
-        id VARCHAR(64) PRIMARY KEY,
-        cell_id VARCHAR(64) NOT NULL,
-        module_ref VARCHAR(64) NOT NULL,
-        inspected_at DATETIME(3) NOT NULL,
-        date_label VARCHAR(32) NOT NULL,
-        image_url VARCHAR(512) NOT NULL,
-        original_camera_url VARCHAR(512) NULL,
-        image_name VARCHAR(255) NOT NULL,
-        analysis_source VARCHAR(100) NOT NULL,
-        is_sample_record BOOLEAN NOT NULL DEFAULT FALSE,
-        operator_note TEXT NOT NULL,
-        primary_category ENUM('Healthy', 'Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
-        microcracks_count INT NOT NULL DEFAULT 0,
-        inactive_regions_count INT NOT NULL DEFAULT 0,
-        broken_cells_count INT NOT NULL DEFAULT 0,
-        finger_interruptions_count INT NOT NULL DEFAULT 0,
-        total_defects_count INT NOT NULL DEFAULT 0,
-        grade ENUM('Grade A', 'Grade B', 'Grade C') NOT NULL,
-        status ENUM('Healthy', 'Minor Defect', 'Critical Defect') NOT NULL,
-        score INT NOT NULL,
-        estimated_power_loss_percent DECIMAL(5,1) NOT NULL,
-        assessment_summary TEXT NOT NULL,
-        assessment_recommendation TEXT NOT NULL,
-        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        INDEX idx_inspections_cell_time (cell_id, inspected_at),
-        INDEX idx_inspections_time (inspected_at DESC),
-        INDEX idx_inspections_grade (grade)
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `);
-
-    await nextPool.query(`
-      CREATE TABLE IF NOT EXISTS inspection_defects (
-        id VARCHAR(64) PRIMARY KEY,
-        inspection_id VARCHAR(64) NOT NULL,
-        sort_order INT NOT NULL DEFAULT 0,
-        category ENUM('Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
-        confidence DECIMAL(4,2) NOT NULL,
-        severity ENUM('Low', 'Moderate', 'Critical') NOT NULL,
-        area_percent DECIMAL(5,1) NOT NULL,
-        bbox_x DECIMAL(5,1) NOT NULL,
-        bbox_y DECIMAL(5,1) NOT NULL,
-        bbox_width DECIMAL(5,1) NOT NULL,
-        bbox_height DECIMAL(5,1) NOT NULL,
-        description TEXT NOT NULL,
-        INDEX idx_defects_inspection (inspection_id),
-        CONSTRAINT fk_defects_inspection
-          FOREIGN KEY (inspection_id) REFERENCES inspections(id)
-          ON DELETE CASCADE
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `);
-
-    await nextPool.query(`
-      CREATE TABLE IF NOT EXISTS inspection_rule_checks (
-        id BIGINT AUTO_INCREMENT PRIMARY KEY,
-        inspection_id VARCHAR(64) NOT NULL,
-        rule_id VARCHAR(64) NOT NULL,
-        label VARCHAR(255) NOT NULL,
-        threshold VARCHAR(128) NOT NULL,
-        observed VARCHAR(128) NOT NULL,
-        passed BOOLEAN NOT NULL,
-        INDEX idx_rules_inspection (inspection_id),
-        CONSTRAINT fk_rules_inspection
-          FOREIGN KEY (inspection_id) REFERENCES inspections(id)
-          ON DELETE CASCADE
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `);
-
-    pool = nextPool;
-    lastDbError = null;
-    return true;
-  } catch (err) {
-    lastDbError = sanitizeDbError(err);
-    return false;
-  }
+  globalDbState.__solarInspectInitPromise = runInit();
+  return globalDbState.__solarInspectInitPromise;
 }
 
 export async function getDbPool(): Promise<Pool> {
@@ -282,6 +376,7 @@ export async function closeDbPool(): Promise<void> {
   if (pool) {
     await pool.end();
     pool = null;
+    globalDbState.__solarInspectPool = null;
   }
 }
 

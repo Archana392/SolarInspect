@@ -237,7 +237,10 @@ function extractElPixelTelemetry(
  * Normalizes uploaded images into a clean JPEG/PNG data URL (<= 1600px) and computes
  * spatial wafer luminance telemetry for cross-checking uploaded images.
  */
-async function prepareImagePayloadForBackend(imageUrl: string): Promise<{
+async function prepareImagePayloadForBackend(
+  imageUrl: string,
+  maxDataUrlBytes = 2_800_000
+): Promise<{
   imageDataUrl: string;
   pixelTelemetry: PixelTelemetryPayload;
 }> {
@@ -273,11 +276,28 @@ async function prepareImagePayloadForBackend(imageUrl: string): Promise<{
 
       const needsResize = img.naturalWidth > maxDim || img.naturalHeight > maxDim;
       let finalDataUrl =
-        supportedMatch && !needsResize && imageUrl.length < 4 * 1024 * 1024
+        supportedMatch && !needsResize && imageUrl.length <= maxDataUrlBytes
           ? imageUrl
           : canvas.toDataURL('image/jpeg', 0.92);
-      if (finalDataUrl.length > 11 * 1024 * 1024) {
-        finalDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+
+      for (const quality of [0.85, 0.76, 0.66]) {
+        if (finalDataUrl.length <= maxDataUrlBytes) break;
+        finalDataUrl = canvas.toDataURL('image/jpeg', quality);
+      }
+
+      if (finalDataUrl.length > maxDataUrlBytes && Math.max(width, height) > 1200) {
+        const downScale = 1200 / Math.max(width, height);
+        const smallCanvas = document.createElement('canvas');
+        smallCanvas.width = Math.max(1, Math.round(width * downScale));
+        smallCanvas.height = Math.max(1, Math.round(height * downScale));
+        const sctx = smallCanvas.getContext('2d');
+        if (sctx) {
+          sctx.drawImage(canvas, 0, 0, smallCanvas.width, smallCanvas.height);
+          for (const quality of [0.82, 0.7, 0.6]) {
+            finalDataUrl = smallCanvas.toDataURL('image/jpeg', quality);
+            if (finalDataUrl.length <= maxDataUrlBytes) break;
+          }
+        }
       }
 
       resolve({
@@ -415,7 +435,8 @@ export async function runInspectionAnalysis(
   } else {
     const isCameraCapture = Boolean(payload.originalCameraUrl);
     const analysisSourceImage = payload.originalCameraUrl || payload.imageUrl;
-    const prepared = await prepareImagePayloadForBackend(analysisSourceImage);
+    const perImageLimit = isCameraCapture ? 1_700_000 : 2_800_000;
+    const prepared = await prepareImagePayloadForBackend(analysisSourceImage, perImageLimit);
     const response = await fetch('/api/inspections/analyze', {
       method: 'POST',
       headers: {
@@ -446,7 +467,7 @@ export async function runInspectionAnalysis(
     }
 
     if (isCameraCapture) {
-      const preparedEl = await prepareImagePayloadForBackend(payload.imageUrl);
+      const preparedEl = await prepareImagePayloadForBackend(payload.imageUrl, perImageLimit);
       persistedImageUrl = preparedEl.imageDataUrl;
       persistedCameraUrl = prepared.imageDataUrl;
     } else {
