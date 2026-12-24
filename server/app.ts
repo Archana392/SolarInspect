@@ -71,13 +71,17 @@ interface RawModelResponse {
   defects?: RawModelDefect[];
 }
 
+const GEMINI_OVERALL_DEADLINE_MS = 42_000;
+const GEMINI_ATTEMPT_TIMEOUT_MS = 22_000;
+const GEMINI_MIN_ATTEMPT_MS = 3_500;
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 50000,
+      timeout: GEMINI_ATTEMPT_TIMEOUT_MS,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -214,31 +218,80 @@ function telemetryToDefects(telemetry: PixelTelemetryPayload) {
   });
 }
 
-async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+function createGeminiTimeoutError(message = 'Gemini request exceeded overall serverless time budget.'): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = 503;
+  return err;
+}
+
+function isNonRetryableGeminiError(status: number | undefined, msgUpper: string): boolean {
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 422) {
+    return true;
+  }
+  return (
+    msgUpper.includes('API_KEY_INVALID') ||
+    msgUpper.includes('PERMISSION_DENIED') ||
+    msgUpper.includes('INVALID_ARGUMENT')
+  );
+}
+
+function isTransientGeminiError(errObj: Error & { status?: number; statusCode?: number }, status: number | undefined, msgUpper: string): boolean {
+  if (isNonRetryableGeminiError(status, msgUpper)) {
+    return false;
+  }
+  return (
+    status === 429 ||
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    errObj.name === 'AbortError' ||
+    errObj.name === 'TimeoutError' ||
+    msgUpper.includes('RESOURCE_EXHAUSTED') ||
+    msgUpper.includes('UNAVAILABLE') ||
+    msgUpper.includes('DEADLINE') ||
+    msgUpper.includes('TIMEOUT') ||
+    msgUpper.includes('ABORT') ||
+    msgUpper.includes('FETCH FAILED') ||
+    msgUpper.includes('429') ||
+    msgUpper.includes('503')
+  );
+}
+
+async function callGeminiWithRetry<T>(
+  fn: (abortSignal: AbortSignal) => Promise<T>,
+  deadlineAt: number,
+  maxAttempts = 3
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < GEMINI_MIN_ATTEMPT_MS) {
+      throw lastError ?? createGeminiTimeoutError();
+    }
+
+    const attemptBudgetMs = Math.min(GEMINI_ATTEMPT_TIMEOUT_MS, remainingMs);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), attemptBudgetMs);
+
     try {
-      return await fn();
+      return await fn(controller.signal);
     } catch (err) {
       lastError = err;
       const errObj = err as Error & { status?: number; statusCode?: number };
       const status = errObj.statusCode || errObj.status;
-      const msg = (errObj.message || '').toUpperCase();
-      const isTransient =
-        status === 503 ||
-        status === 502 ||
-        status === 504 ||
-        errObj.name === 'AbortError' ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('DEADLINE') ||
-        msg.includes('TIMEOUT') ||
-        msg.includes('ABORT') ||
-        msg.includes('FETCH FAILED') ||
-        msg.includes('503');
-      if (!isTransient || attempt === maxAttempts) {
+      const msgUpper = (errObj.message || '').toUpperCase();
+
+      if (!isTransientGeminiError(errObj, status, msgUpper) || attempt === maxAttempts) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
+
+      const backoffMs = Math.min(1500, 500 * attempt);
+      if (Date.now() + backoffMs + GEMINI_MIN_ATTEMPT_MS >= deadlineAt) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    } finally {
+      clearTimeout(timer);
     }
   }
   throw lastError;
@@ -336,7 +389,8 @@ async function runGeminiPass(
   base64Data: string,
   mimeType: string,
   prompt: string,
-  thinkingLevel: ThinkingLevel
+  thinkingLevel: ThinkingLevel,
+  deadlineAt: number
 ): Promise<RawModelResponse> {
   const systemInstruction = `You are a high-precision photovoltaic (PV) electroluminescence (EL) and solar-cell defect inspection engine.
 Your top priority is NEVER missing real solar-cell damage (zero false negatives on damaged cells).
@@ -359,28 +413,31 @@ Critical rules:
 - Set hasAnyVisibleDamage = true and populate defects with bounding boxes (ymin, xmin, ymax, xmax on 0-1000 scale) whenever ANY damage is present.
 - ONLY return hasAnyVisibleDamage = false and defects = [] when the entire silicon wafer surface is genuinely smooth and uniform.`;
 
-  const response = await callGeminiWithRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: base64Data,
+  const response = await callGeminiWithRetry(
+    (abortSignal) =>
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Data,
+              },
             },
-          },
-          { text: prompt },
-        ],
-      },
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel },
-        responseMimeType: 'application/json',
-        responseSchema: DEFECT_RESPONSE_SCHEMA,
-        seed: 42,
-      },
-    })
+            { text: prompt },
+          ],
+        },
+        config: {
+          abortSignal,
+          systemInstruction,
+          thinkingConfig: { thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: DEFECT_RESPONSE_SCHEMA,
+          seed: 42,
+        },
+      }),
+    deadlineAt
   );
 
   const rawText = (response.text || '').trim();
@@ -428,12 +485,15 @@ async function analyzeSolarImageWithGemini(
       : 'Inspect this solar cell / panel image thoroughly for ALL cracks, dark inactive patches, broken sections, or finger interruptions.') +
     telemetryHintsText;
 
+  const deadlineAt = Date.now() + GEMINI_OVERALL_DEADLINE_MS;
+
   const pass1 = await runGeminiPass(
     ai,
     base64Data,
     mimeType,
     basePrompt,
-    ThinkingLevel.LOW
+    ThinkingLevel.LOW,
+    deadlineAt
   );
   let defects = sanitizeDefects(pass1.defects || []);
   let finalSummary = pass1.analysisSummary || '';
@@ -448,7 +508,11 @@ async function analyzeSolarImageWithGemini(
     (pass1.uniformityAssessment &&
       !pass1.uniformityAssessment.toLowerCase().includes('uniform'));
 
-  if (defects.length === 0 && (modelFlaggedNonUniform || hasStrongTelemetry)) {
+  if (
+    defects.length === 0 &&
+    (modelFlaggedNonUniform || hasStrongTelemetry) &&
+    deadlineAt - Date.now() >= 10_000
+  ) {
     const retryPrompt = `HIGH-SENSITIVITY RE-INSPECTION REQUIRED:
 The initial pass returned 0 bounding boxes, even though visual uniformity (${pass1.uniformityAssessment || 'flagged'}) or spatial intensity analysis indicated localized anomalies${telemetryHintsText ? ':' + telemetryHintsText : '.'}
 Re-examine EVERY quadrant of the solar cell closely. Look for:
@@ -462,7 +526,8 @@ If ANY damage exists, you MUST return bounding boxes for every affected region.`
       base64Data,
       mimeType,
       retryPrompt,
-      ThinkingLevel.MEDIUM
+      ThinkingLevel.MEDIUM,
+      deadlineAt
     );
     defects = sanitizeDefects(pass2.defects || []);
     if (pass2.analysisSummary) {
@@ -789,10 +854,11 @@ export function registerApiRoutes(app: express.Express): void {
         // Keep original message if not JSON
       }
 
+      const msgUpper = message.toUpperCase();
       if (
         status === 403 ||
-        message.includes('API_KEY_INVALID') ||
-        message.includes('PERMISSION_DENIED')
+        msgUpper.includes('API_KEY_INVALID') ||
+        msgUpper.includes('PERMISSION_DENIED')
       ) {
         res.status(403).json({
           error:
@@ -800,7 +866,7 @@ export function registerApiRoutes(app: express.Express): void {
         });
         return;
       }
-      if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
+      if (status === 429 || msgUpper.includes('RESOURCE_EXHAUSTED')) {
         res.status(429).json({
           error:
             'Gemini API rate limit reached (HTTP 429). Please wait a moment or check quota in project environment variables; no inspection record was saved.',
@@ -809,13 +875,20 @@ export function registerApiRoutes(app: express.Express): void {
       }
       if (
         status === 503 ||
-        message.includes('UNAVAILABLE') ||
-        message.toLowerCase().includes('high demand')
+        status === 502 ||
+        status === 504 ||
+        errorObj.name === 'AbortError' ||
+        errorObj.name === 'TimeoutError' ||
+        msgUpper.includes('UNAVAILABLE') ||
+        msgUpper.includes('HIGH DEMAND') ||
+        msgUpper.includes('TIMEOUT') ||
+        msgUpper.includes('DEADLINE') ||
+        msgUpper.includes('ABORT')
       ) {
         res.status(503).json({
           error: message.includes('GEMINI_API_KEY')
             ? message
-            : 'Gemini Vision service is temporarily overloaded (HTTP 503). Please retry in a few moments; no inspection record was saved.',
+            : 'Gemini Vision service is temporarily unavailable or timed out (HTTP 503). Please retry in a few moments; no inspection record was saved.',
         });
         return;
       }
