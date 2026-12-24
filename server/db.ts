@@ -129,18 +129,39 @@ function isLoopbackHost(host: string): boolean {
 }
 
 function getMySqlConfig(): MySqlConfig {
-  const host = (process.env.MYSQL_HOST || '127.0.0.1').trim();
-  const port = Number(process.env.MYSQL_PORT || 3306);
-  const user = (process.env.MYSQL_USER || 'root').trim();
-  const password = process.env.MYSQL_PASSWORD ?? '';
-  const database = (process.env.MYSQL_DATABASE || 'solarinspect').trim();
-  const isLocalLoopback = isLoopbackHost(host);
+  const mysqlHost = process.env.MYSQL_HOST?.trim();
+  const tidbHost = process.env.TIDB_HOST?.trim();
+  const usingTidb = !mysqlHost && Boolean(tidbHost);
 
-  if (!/^[A-Za-z0-9_]+$/.test(database)) {
-    throw new Error('MYSQL_DATABASE must contain only alphanumeric characters and underscores.');
+  const host = mysqlHost || tidbHost || '127.0.0.1';
+  const portRaw = process.env.MYSQL_PORT?.trim() || process.env.TIDB_PORT?.trim();
+  const port = Number(portRaw || (usingTidb ? 4000 : 3306));
+  const user =
+    process.env.MYSQL_USER?.trim() || process.env.TIDB_USER?.trim() || 'root';
+
+  const hasMysqlPassword =
+    typeof process.env.MYSQL_PASSWORD === 'string' &&
+    process.env.MYSQL_PASSWORD.length > 0;
+  const password = usingTidb
+    ? hasMysqlPassword
+      ? (process.env.MYSQL_PASSWORD as string)
+      : (process.env.TIDB_PASSWORD ?? '')
+    : (process.env.MYSQL_PASSWORD ?? process.env.TIDB_PASSWORD ?? '');
+
+  const database =
+    process.env.MYSQL_DATABASE?.trim() ||
+    process.env.TIDB_DATABASE?.trim() ||
+    'solarinspect';
+  const isLocalLoopback = isLoopbackHost(host);
+  const isTiDbHost = usingTidb || host.endsWith('.tidbcloud.com');
+
+  if (!/^[A-Za-z0-9_-]+$/.test(database)) {
+    throw new Error(
+      'Database name (MYSQL_DATABASE / TIDB_DATABASE) must contain only alphanumeric characters, underscores, or hyphens.'
+    );
   }
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-    throw new Error('MYSQL_PORT must be a valid TCP port.');
+    throw new Error('Database port (MYSQL_PORT / TIDB_PORT) must be a valid TCP port.');
   }
 
   const defaultLimit = process.env.VERCEL ? 3 : 5;
@@ -155,7 +176,7 @@ function getMySqlConfig(): MySqlConfig {
     : 10000;
 
   const sslEnv = (process.env.MYSQL_SSL || '').trim().toLowerCase();
-  const useSsl = sslEnv === 'true' || (!isLocalLoopback && sslEnv !== 'false');
+  const useSsl = isTiDbHost || sslEnv === 'true' || (!isLocalLoopback && sslEnv !== 'false');
   const sslCa = process.env.MYSQL_SSL_CA?.trim()
     ? process.env.MYSQL_SSL_CA.replace(/\\n/g, '\n')
     : undefined;
@@ -180,11 +201,23 @@ function getMySqlConfig(): MySqlConfig {
   };
 }
 
+export function isDatabaseConfigured(): boolean {
+  const mysqlHost = process.env.MYSQL_HOST?.trim();
+  const tidbHost = process.env.TIDB_HOST?.trim();
+  const host = mysqlHost || tidbHost || (process.env.VERCEL ? '' : '127.0.0.1');
+  const database =
+    process.env.MYSQL_DATABASE?.trim() ||
+    process.env.TIDB_DATABASE?.trim() ||
+    'solarinspect';
+  return Boolean(host && database);
+}
+
 function sanitizeDbError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : 'Database operation failed.';
-  const password = process.env.MYSQL_PASSWORD;
-  if (password && password.length > 0) {
-    return msg.split(password).join('***');
+  let msg = err instanceof Error ? err.message : 'Database operation failed.';
+  for (const secret of [process.env.MYSQL_PASSWORD, process.env.TIDB_PASSWORD]) {
+    if (secret && secret.length > 0) {
+      msg = msg.split(secret).join('***');
+    }
   }
   return msg;
 }
@@ -358,15 +391,20 @@ export async function checkDbHealth(): Promise<{
   database: string;
   error?: string;
 }> {
-  const cfg = getMySqlConfig();
+  let database =
+    process.env.MYSQL_DATABASE?.trim() ||
+    process.env.TIDB_DATABASE?.trim() ||
+    'solarinspect';
   try {
+    const cfg = getMySqlConfig();
+    database = cfg.database;
     const activePool = await getDbPool();
     await activePool.query('SELECT 1');
-    return { connected: true, database: cfg.database };
+    return { connected: true, database };
   } catch (err) {
     return {
       connected: false,
-      database: cfg.database,
+      database,
       error: sanitizeDbError(err),
     };
   }

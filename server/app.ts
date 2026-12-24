@@ -8,6 +8,7 @@ import {
   getDashboardStats,
   getInspectionById,
   insertInspection,
+  isDatabaseConfigured,
   listInspections,
 } from './db.ts';
 import {
@@ -514,6 +515,7 @@ function sanitizeServerMessage(raw: string): string {
   for (const secret of [
     process.env.GEMINI_API_KEY,
     process.env.MYSQL_PASSWORD,
+    process.env.TIDB_PASSWORD,
     process.env.BLOB_READ_WRITE_TOKEN,
   ]) {
     if (secret && secret.trim().length > 0) {
@@ -719,10 +721,7 @@ export function registerApiRoutes(app: express.Express): void {
       runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       blobConfigured: isBlobStorageConfigured(),
-      dbConfigured: Boolean(
-        (process.env.MYSQL_HOST || '127.0.0.1').trim() &&
-          (process.env.MYSQL_DATABASE || 'solarinspect').trim()
-      ),
+      dbConfigured: isDatabaseConfigured(),
       dbConnected: dbHealth.connected,
       database: dbHealth.database,
       ...(dbHealth.error ? { dbError: dbHealth.error } : {}),
