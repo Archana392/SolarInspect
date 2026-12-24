@@ -280,20 +280,20 @@ async function prepareImagePayloadForBackend(
           ? imageUrl
           : canvas.toDataURL('image/jpeg', 0.92);
 
-      for (const quality of [0.85, 0.76, 0.66]) {
+      for (const quality of [0.85, 0.76, 0.66, 0.56]) {
         if (finalDataUrl.length <= maxDataUrlBytes) break;
         finalDataUrl = canvas.toDataURL('image/jpeg', quality);
       }
 
-      if (finalDataUrl.length > maxDataUrlBytes && Math.max(width, height) > 1200) {
-        const downScale = 1200 / Math.max(width, height);
+      if (finalDataUrl.length > maxDataUrlBytes) {
+        const downScale = Math.min(0.75, 1024 / Math.max(1, width, height));
         const smallCanvas = document.createElement('canvas');
         smallCanvas.width = Math.max(1, Math.round(width * downScale));
         smallCanvas.height = Math.max(1, Math.round(height * downScale));
         const sctx = smallCanvas.getContext('2d');
         if (sctx) {
           sctx.drawImage(canvas, 0, 0, smallCanvas.width, smallCanvas.height);
-          for (const quality of [0.82, 0.7, 0.6]) {
+          for (const quality of [0.82, 0.7, 0.6, 0.5]) {
             finalDataUrl = smallCanvas.toDataURL('image/jpeg', quality);
             if (finalDataUrl.length <= maxDataUrlBytes) break;
           }

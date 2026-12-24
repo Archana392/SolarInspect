@@ -710,7 +710,7 @@ function validateInspectionPayload(body: unknown): InspectionRecord {
 }
 
 export function registerApiRoutes(app: express.Express): void {
-  if (!process.env.VERCEL && !isBlobStorageConfigured()) {
+  if (!process.env.VERCEL) {
     app.use('/uploads', express.static(UPLOADS_ROOT_DIR));
   }
 

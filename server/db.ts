@@ -133,6 +133,12 @@ function getMySqlConfig(): MySqlConfig {
   const tidbHost = process.env.TIDB_HOST?.trim();
   const usingTidb = !mysqlHost && Boolean(tidbHost);
 
+  if (process.env.VERCEL && !mysqlHost && !tidbHost) {
+    throw new Error(
+      'Database host is not configured for Vercel deployment (set TIDB_HOST or MYSQL_HOST).'
+    );
+  }
+
   const host = mysqlHost || tidbHost || '127.0.0.1';
   const portRaw = process.env.MYSQL_PORT?.trim() || process.env.TIDB_PORT?.trim();
   const port = Number(portRaw || (usingTidb ? 4000 : 3306));
@@ -222,6 +228,79 @@ function sanitizeDbError(err: unknown): string {
   return msg;
 }
 
+export async function ensureInspectionSchema(
+  executor: Pick<Pool, 'query'>
+): Promise<void> {
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS inspections (
+      id VARCHAR(64) PRIMARY KEY,
+      cell_id VARCHAR(64) NOT NULL,
+      module_ref VARCHAR(64) NOT NULL,
+      inspected_at DATETIME(3) NOT NULL,
+      date_label VARCHAR(32) NOT NULL,
+      image_url VARCHAR(512) NOT NULL,
+      original_camera_url VARCHAR(512) NULL,
+      image_name VARCHAR(255) NOT NULL,
+      analysis_source VARCHAR(100) NOT NULL,
+      is_sample_record BOOLEAN NOT NULL DEFAULT FALSE,
+      operator_note TEXT NOT NULL,
+      primary_category ENUM('Healthy', 'Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
+      microcracks_count INT NOT NULL DEFAULT 0,
+      inactive_regions_count INT NOT NULL DEFAULT 0,
+      broken_cells_count INT NOT NULL DEFAULT 0,
+      finger_interruptions_count INT NOT NULL DEFAULT 0,
+      total_defects_count INT NOT NULL DEFAULT 0,
+      grade ENUM('Grade A', 'Grade B', 'Grade C') NOT NULL,
+      status ENUM('Healthy', 'Minor Defect', 'Critical Defect') NOT NULL,
+      score INT NOT NULL,
+      estimated_power_loss_percent DECIMAL(5,1) NOT NULL,
+      assessment_summary TEXT NOT NULL,
+      assessment_recommendation TEXT NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_inspections_cell_time (cell_id, inspected_at),
+      INDEX idx_inspections_time (inspected_at DESC),
+      INDEX idx_inspections_grade (grade)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS inspection_defects (
+      id VARCHAR(64) PRIMARY KEY,
+      inspection_id VARCHAR(64) NOT NULL,
+      sort_order INT NOT NULL DEFAULT 0,
+      category ENUM('Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
+      confidence DECIMAL(4,2) NOT NULL,
+      severity ENUM('Low', 'Moderate', 'Critical') NOT NULL,
+      area_percent DECIMAL(5,1) NOT NULL,
+      bbox_x DECIMAL(5,1) NOT NULL,
+      bbox_y DECIMAL(5,1) NOT NULL,
+      bbox_width DECIMAL(5,1) NOT NULL,
+      bbox_height DECIMAL(5,1) NOT NULL,
+      description TEXT NOT NULL,
+      INDEX idx_defects_inspection (inspection_id),
+      CONSTRAINT fk_defects_inspection
+        FOREIGN KEY (inspection_id) REFERENCES inspections(id)
+        ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS inspection_rule_checks (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      inspection_id VARCHAR(64) NOT NULL,
+      rule_id VARCHAR(64) NOT NULL,
+      label VARCHAR(255) NOT NULL,
+      threshold VARCHAR(128) NOT NULL,
+      observed VARCHAR(128) NOT NULL,
+      passed BOOLEAN NOT NULL,
+      INDEX idx_rules_inspection (inspection_id),
+      CONSTRAINT fk_rules_inspection
+        FOREIGN KEY (inspection_id) REFERENCES inspections(id)
+        ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+}
+
 export async function initDatabase(): Promise<boolean> {
   if (pool) {
     return true;
@@ -231,11 +310,12 @@ export async function initDatabase(): Promise<boolean> {
   }
 
   const runInit = async (): Promise<boolean> => {
-    const cfg = getMySqlConfig();
-    const allowLocalKeyRetrieval =
-      process.env.NODE_ENV !== 'production' && cfg.isLocalLoopback && !cfg.ssl;
-
+    let nextPool: Pool | null = null;
     try {
+      const cfg = getMySqlConfig();
+      const allowLocalKeyRetrieval =
+        process.env.NODE_ENV !== 'production' && cfg.isLocalLoopback && !cfg.ssl;
+
       if (!cfg.skipCreateDatabase) {
         const bootstrapConn = await mysql.createConnection({
           host: cfg.host,
@@ -266,7 +346,7 @@ export async function initDatabase(): Promise<boolean> {
         }
       }
 
-      const nextPool = mysql.createPool({
+      nextPool = mysql.createPool({
         host: cfg.host,
         port: cfg.port,
         user: cfg.user,
@@ -285,74 +365,7 @@ export async function initDatabase(): Promise<boolean> {
         ...(allowLocalKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
       });
 
-      await nextPool.query(`
-        CREATE TABLE IF NOT EXISTS inspections (
-          id VARCHAR(64) PRIMARY KEY,
-          cell_id VARCHAR(64) NOT NULL,
-          module_ref VARCHAR(64) NOT NULL,
-          inspected_at DATETIME(3) NOT NULL,
-          date_label VARCHAR(32) NOT NULL,
-          image_url VARCHAR(512) NOT NULL,
-          original_camera_url VARCHAR(512) NULL,
-          image_name VARCHAR(255) NOT NULL,
-          analysis_source VARCHAR(100) NOT NULL,
-          is_sample_record BOOLEAN NOT NULL DEFAULT FALSE,
-          operator_note TEXT NOT NULL,
-          primary_category ENUM('Healthy', 'Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
-          microcracks_count INT NOT NULL DEFAULT 0,
-          inactive_regions_count INT NOT NULL DEFAULT 0,
-          broken_cells_count INT NOT NULL DEFAULT 0,
-          finger_interruptions_count INT NOT NULL DEFAULT 0,
-          total_defects_count INT NOT NULL DEFAULT 0,
-          grade ENUM('Grade A', 'Grade B', 'Grade C') NOT NULL,
-          status ENUM('Healthy', 'Minor Defect', 'Critical Defect') NOT NULL,
-          score INT NOT NULL,
-          estimated_power_loss_percent DECIMAL(5,1) NOT NULL,
-          assessment_summary TEXT NOT NULL,
-          assessment_recommendation TEXT NOT NULL,
-          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          INDEX idx_inspections_cell_time (cell_id, inspected_at),
-          INDEX idx_inspections_time (inspected_at DESC),
-          INDEX idx_inspections_grade (grade)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-      `);
-
-      await nextPool.query(`
-        CREATE TABLE IF NOT EXISTS inspection_defects (
-          id VARCHAR(64) PRIMARY KEY,
-          inspection_id VARCHAR(64) NOT NULL,
-          sort_order INT NOT NULL DEFAULT 0,
-          category ENUM('Microcrack', 'Inactive Region', 'Broken Cell', 'Finger Interruption') NOT NULL,
-          confidence DECIMAL(4,2) NOT NULL,
-          severity ENUM('Low', 'Moderate', 'Critical') NOT NULL,
-          area_percent DECIMAL(5,1) NOT NULL,
-          bbox_x DECIMAL(5,1) NOT NULL,
-          bbox_y DECIMAL(5,1) NOT NULL,
-          bbox_width DECIMAL(5,1) NOT NULL,
-          bbox_height DECIMAL(5,1) NOT NULL,
-          description TEXT NOT NULL,
-          INDEX idx_defects_inspection (inspection_id),
-          CONSTRAINT fk_defects_inspection
-            FOREIGN KEY (inspection_id) REFERENCES inspections(id)
-            ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-      `);
-
-      await nextPool.query(`
-        CREATE TABLE IF NOT EXISTS inspection_rule_checks (
-          id BIGINT AUTO_INCREMENT PRIMARY KEY,
-          inspection_id VARCHAR(64) NOT NULL,
-          rule_id VARCHAR(64) NOT NULL,
-          label VARCHAR(255) NOT NULL,
-          threshold VARCHAR(128) NOT NULL,
-          observed VARCHAR(128) NOT NULL,
-          passed BOOLEAN NOT NULL,
-          INDEX idx_rules_inspection (inspection_id),
-          CONSTRAINT fk_rules_inspection
-            FOREIGN KEY (inspection_id) REFERENCES inspections(id)
-            ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-      `);
+      await ensureInspectionSchema(nextPool);
 
       pool = nextPool;
       lastDbError = null;
@@ -360,6 +373,9 @@ export async function initDatabase(): Promise<boolean> {
       globalDbState.__solarInspectLastDbError = null;
       return true;
     } catch (err) {
+      if (nextPool) {
+        await nextPool.end().catch(() => {});
+      }
       lastDbError = sanitizeDbError(err);
       globalDbState.__solarInspectLastDbError = lastDbError;
       return false;
